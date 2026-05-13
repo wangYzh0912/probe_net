@@ -1,13 +1,12 @@
 import os
 import time
 import ctypes
-import numpy as np
 import mindspore as ms
 from mindspore import nn, Tensor, ops
 import mindspore.dataset as ds
 from mindspore.train.callback import Callback
 from mindformers import GPT2LMHeadModel, GPT2Config, Trainer, TrainingArguments
-from mindformers.models.modeling_utils import PreTrainedModel
+from mindspore import Model
 
 # =========================================================================
 # 全局配置 & 测试开关
@@ -16,79 +15,10 @@ TRAIN_DATA_PATH = "./gpt2/wikitext2_data/gpt2_train_1025.mindrecord"
 SO_PROBE_PATH = os.path.abspath("./libprobe_kernel.so")
 SO_HOST_PATH = os.path.abspath("./libhost_mem.so")
 
-# 先设为 False 跑一次记录 Baseline；再设为 True 跑一次记录 Probe 耗时
 USE_PROBE = True
 
 # =========================================================================
-# 1. 极致精度的性能分析回调 (Profiler Callback)
-# =========================================================================
-class StepTimeProfiler(Callback):
-    def __init__(self, warmup_steps=1):
-        super(StepTimeProfiler, self).__init__()
-        self.step_times = []
-        self.warmup_steps = warmup_steps
-        self.step_start_time = 0
-
-    def step_begin(self, run_context):
-        # 记录每一步开始的绝对物理时间
-        self.step_start_time = time.perf_counter()
-
-    def step_end(self, run_context):
-        # 计算单步耗时 (毫秒)
-        step_time_ms = (time.perf_counter() - self.step_start_time) * 1000
-        cb_params = run_context.original_args()
-        cur_step = cb_params.cur_step_num
-
-        # 核心：必须跳过前几步！因为第一步包含了巨长的图编译时间
-        if cur_step > self.warmup_steps:
-            self.step_times.append(step_time_ms)
-            print(f"   [Profiler] Step {cur_step} Execution Time: {step_time_ms:.2f} ms")
-
-    def end(self, run_context):
-        if self.step_times:
-            avg_time = sum(self.step_times) / len(self.step_times)
-            print("[Final Performance Summary]")
-            print(f"Mode: {'With Probe (Zero-Bubble)' if USE_PROBE else 'Baseline (Pure Model)'}")
-            print(f"Total valid steps recorded: {len(self.step_times)}")
-            print(f"Average Step Time (excl. warmup): {avg_time:.2f} ms")
-
-# =========================================================================
-# 2. 探针包装器 (继承自 PreTrainedModel)
-# =========================================================================
-class ProbeWrappedModel(PreTrainedModel):
-    def __init__(self, model, so_path, flag_addr):
-        super(ProbeWrappedModel, self).__init__(model.config)
-        self.model = model
-        self.probe_op = ops.Custom(f"{so_path}:probe_kernel",
-                                   out_shape=[1],       
-                                   out_dtype=ms.uint8,  
-                                   func_type="aot")     
-        self.probe_op.set_device("CPU")
-        self.depend = ops.Depend()
-        self.addr_param = ms.Parameter(Tensor(np.array([flag_addr], dtype=np.int64)), 
-                                      requires_grad=False, name="probe_flag_addr")
-
-    def construct(self, input_ids, input_mask=None, labels=None):
-        output = self.model(input_ids, input_mask, labels)
-        
-        if isinstance(output, tuple):
-            loss = output[0]
-            rest = output[1:]
-        else:
-            loss = output
-            rest = None
-            
-        addr_device = self.addr_param + 0
-        addr_dep = self.depend(addr_device, loss)
-        probe_out = self.probe_op(addr_dep)
-        final_loss = self.depend(loss, probe_out)
-        
-        if rest is not None:
-            return (final_loss,) + rest
-        return final_loss
-
-# =========================================================================
-# 3. 探针环境初始化
+# 1. 探针环境初始化
 # =========================================================================
 def init_probe_environment():
     ms.set_context(mode=ms.GRAPH_MODE, device_target="Ascend")
@@ -96,61 +26,128 @@ def init_probe_environment():
     host_lib.alloc_pinned_mem.restype = ctypes.c_uint64
     flag_addr = host_lib.alloc_pinned_mem()
     if flag_addr == 0:
-        print("[FATAL] Memory allocation failed!")
-        exit(1)
+        raise RuntimeError("[FATAL] Memory allocation failed!")
     return flag_addr
+
+# =========================================================================
+# 2. 宏观耗时分析回调 (针对数据下沉模式)
+# =========================================================================
+class SinkTimeProfiler(Callback):
+    def __init__(self, sink_size):
+        super(SinkTimeProfiler, self).__init__()
+        self.sink_start_time = 0
+        self.sink_size = sink_size
+
+    def step_begin(self, run_context):
+        # 在数据下沉模式下，这里的 step 实际上是指一个 sink batch（例如 10 步）
+        self.sink_start_time = time.perf_counter()
+        print(f"\n[Python Profiler] ---> Pushing {self.sink_size} steps to NPU...")
+
+    def step_end(self, run_context):
+        sink_time_ms = (time.perf_counter() - self.sink_start_time) * 1000
+        cb_params = run_context.original_args()
+        cur_epoch = cb_params.cur_epoch_num
+        
+        print(f"[Python Profiler] <--- NPU finished {self.sink_size} steps. Epoch: {cur_epoch} | Time taken: {sink_time_ms:.2f} ms")
+
+# =========================================================================
+# 3. 外层探针训练微栏 (双探针 + Math Blocker)
+# =========================================================================
+class ProbeTrainOneStepCell(nn.Cell):
+    def __init__(self, network, optimizer, so_path, flag_addr):
+        super().__init__(auto_prefix=False)
+        self.network = network
+        self.network.set_grad()
+        self.optimizer = optimizer
+        
+        # 保持原生自动求导，不破坏内部元组
+        self.grad_fn = ops.value_and_grad(self.network, grad_position=None, weights=self.optimizer.parameters)
+        
+        self.start_probe = ops.Custom(f"{so_path}:start_probe_kernel", out_shape=[1], out_dtype=ms.uint8, func_type="aot")
+        self.start_probe.set_device("CPU")
+        self.end_probe = ops.Custom(f"{so_path}:end_probe_kernel", out_shape=[1], out_dtype=ms.uint8, func_type="aot")
+        self.end_probe.set_device("CPU")
+        
+        self.addr_param = ms.Parameter(ms.Tensor([flag_addr], dtype=ms.int64), requires_grad=False)
+        self.depend = ops.Depend()
+
+    def construct(self, *inputs):
+        addr = self.addr_param + 0
+        
+        # 1. 发令：触发 I/O
+        addr_start = self.depend(addr, inputs[0])
+        start_sig = self.start_probe(addr_start)
+        
+        # 2. 原生前向+反向
+        loss, grads = self.grad_fn(*inputs)
+        
+        # 3. 拦截：等待 I/O
+        addr_end = self.depend(addr, grads[0])
+        end_sig = self.end_probe(addr_end, start_sig)
+        
+        # 4. 核心修复：无损依赖控制
+        # 放弃加法操作，直接让整个梯度元组依赖于 end_sig
+        safe_grads = self.depend(grads, end_sig)
+        
+        # 5. 放行优化器
+        opt_res = self.optimizer(safe_grads)
+        loss = self.depend(loss, opt_res)
+        
+        return loss
 
 # =========================================================================
 # 4. 主函数 
 # =========================================================================
 if __name__ == "__main__":
-    print(f"\n[Setup] Running Benchmark. USE_PROBE = {USE_PROBE}")
+    print(f"\n[Setup] Running Native Model Benchmark. USE_PROBE = {USE_PROBE}")
     
     flag_addr = 0
     if USE_PROBE:
         flag_addr = init_probe_environment()
     else:
-        # Baseline 模式也需要设置基本 Context
         ms.set_context(mode=ms.GRAPH_MODE, device_target="Ascend")
 
+    # 1. 基础模型
     config = GPT2Config(
         seq_length=1024, vocab_size=50257, hidden_size=1600, 
         num_layers=48, num_heads=25, compute_dtype=ms.float16,
         layernorm_compute_type=ms.float32, softmax_compute_type=ms.float16, use_past=False
     )
-    
-    # 构建模型
-    model = GPT2LMHeadModel(config)
-    if USE_PROBE:
-        print("[Setup] Wrapping model with NPU Probe...")
-        model = ProbeWrappedModel(model, SO_PROBE_PATH, flag_addr)
-    else:
-        print("[Setup] Using pure baseline model...")
+    base_model = GPT2LMHeadModel(config)
 
-    # 构建数据集
+    # 2. 数据集
     dataset = ds.MindDataset(dataset_files=TRAIN_DATA_PATH)
     dataset = dataset.batch(batch_size=2, drop_remainder=True)
-    
-    dataset = dataset.take(100) 
+    dataset = dataset.take(20) # 取 20 步
 
-    args = TrainingArguments(
-        output_dir="./output",
-        num_train_epochs=1,
-        batch_size=2,
-        learning_rate=1e-5,
-        sink_mode=False # 【关键】关闭数据下沉，确保 StepTimeProfiler 能精确拦截每一步
-    )
+    # 3. 探针包装与原生 Model 实例化
+    sink_size = 10
+    profiler_cb = SinkTimeProfiler(sink_size=sink_size)
+    lr = 1e-5
     
-    profiler_cb = StepTimeProfiler(warmup_steps=1)
-
-    trainer = Trainer(
-        task='text_generation',
-        model=model,
-        args=args,
+    if USE_PROBE:
+        print("[Setup] Injecting Custom Dual-Probe Wrapper into ms.Model...")
+        base_opt = nn.AdamWeightDecay(base_model.trainable_params(), learning_rate=lr)
+        
+        # 实例化我们的探针外壳
+        probe_wrapper = ProbeTrainOneStepCell(base_model, base_opt, SO_PROBE_PATH, flag_addr)
+        
+        # 核心：直接使用 MindSpore 原生 Model 接收自定义单步训练网
+        ms_model = Model(probe_wrapper)
+    else:
+        print("[Setup] Using pure baseline Model...")
+        base_opt = nn.AdamWeightDecay(base_model.trainable_params(), learning_rate=lr)
+        # Baseline 使用框架原生的 TrainOneStepCell
+        baseline_wrapper = nn.TrainOneStepCell(base_model, base_opt)
+        ms_model = Model(baseline_wrapper)
+    
+    print("\n Starting Training Loop (Dataset Sink Enabled)...\n")
+    
+    # 4. 执行原生数据下沉训练
+    ms_model.train(
+        epoch=1,
         train_dataset=dataset,
-        callbacks=[profiler_cb]
+        callbacks=[profiler_cb],
+        dataset_sink_mode=True,  # 开启数据下沉
+        sink_size=sink_size      # 每 10 步向 NPU 下发一次计算图
     )
-    
-    print("\nStarting Training Loop...\n")
-    # 将 Callback 传入 Trainer
-    trainer.train()
